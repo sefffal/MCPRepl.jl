@@ -1,0 +1,42 @@
+# Julia
+*.jl.cov
+*.jl.*.cov
+*.jl.mem
+deps/deps.jl
+
+# Example project (for local testing)
+example-project/
+
+# Node.js / npm
+node_modules/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Keep dashboard-ui/dist/ (production build for distribution)
+# but ignore other dist/ directories
+dist/
+!dashboard-ui/dist/
+
+# VS Code
+.vscode/settings.json
+.vscode/mcp.json
+
+# Environment
+.env
+Manifest.toml
+
+# MCPRepl configuration (contains API keys and security settings)
+.mcprepl/security.json
+.mcprepl/agents.json
+
+**/.DS_Store
+.kilocode/mcp.json
+crush.json
+**/coverage-lcov.info
+
+HANDOFF.md
+
+# Local runtime artifact shipped in the v0.5.1 tarball
+.mcprepl/events.db

@@ -1,0 +1,132 @@
+{
+  "$schema": "./tools-schema.json",
+  "_comment": "Tool configuration for MCPRepl MCP server. Enable/disable tool sets or individual tools.",
+  "tool_sets": {
+    "core": {
+      "enabled": true,
+      "description": "Essential tools for basic MCP server operation",
+      "tokens": "~600",
+      "tools": [
+        "ping",
+        "usage_instructions",
+        "investigate_environment",
+        "tool_help",
+        "manage_repl"
+      ]
+    },
+    "execution": {
+      "enabled": true,
+      "description": "REPL code execution",
+      "tokens": "~500",
+      "tools": [
+        "ex"
+      ]
+    },
+    "code-analysis": {
+      "enabled": true,
+      "description": "Basic code introspection (types, methods, names)",
+      "tokens": "~200",
+      "tools": [
+        "type_info",
+        "search_methods",
+        "list_names"
+      ]
+    },
+    "advanced-analysis": {
+      "enabled": true,
+      "description": "Advanced code inspection (macros, IR, profiling)",
+      "tokens": "~300",
+      "tools": [
+        "macro_expand",
+        "code_lowered",
+        "code_typed",
+        "profile_code"
+      ]
+    },
+    "code-quality": {
+      "enabled": true,
+      "description": "Code formatting and linting",
+      "tokens": "~100",
+      "tools": [
+        "format_code",
+        "lint_package"
+      ]
+    },
+    "lsp": {
+      "enabled": false,
+      "description": "Language Server Protocol integrations",
+      "tokens": "~400",
+      "tools": [
+        "lsp_document_symbols",
+        "lsp_workspace_symbols",
+        "lsp_goto_definition",
+        "lsp_find_references",
+        "lsp_code_actions",
+        "lsp_rename"
+      ]
+    },
+    "debugging": {
+      "enabled": false,
+      "description": "Interactive debugging tools",
+      "tokens": "~1,000",
+      "tools": [
+        "start_debug_session",
+        "debug_step_over",
+        "debug_step_into",
+        "debug_step_out",
+        "debug_continue",
+        "debug_stop",
+        "open_file_and_set_breakpoint",
+        "add_watch_expression",
+        "copy_debug_value"
+      ]
+    },
+    "package-management": {
+      "enabled": true,
+      "description": "Julia package installation and removal",
+      "tokens": "~100",
+      "tools": [
+        "pkg_add",
+        "pkg_rm"
+      ]
+    },
+    "testing": {
+      "enabled": true,
+      "description": "Test execution and coverage reporting",
+      "tokens": "~200",
+      "tools": [
+        "run_tests"
+      ]
+    },
+    "vscode": {
+      "enabled": false,
+      "description": "VS Code editor integration",
+      "tokens": "~200",
+      "tools": [
+        "execute_vscode_command",
+        "list_vscode_commands"
+      ]
+    },
+    "education": {
+      "enabled": true,
+      "description": "Learning and quiz tools",
+      "tokens": "~1,000",
+      "tools": [
+        "usage_quiz"
+      ]
+    },
+    "supervisor": {
+      "enabled": false,
+      "description": "Multi-agent process supervision and management",
+      "tokens": "~200",
+      "tools": [
+        "supervisor_status",
+        "supervisor_start_agent",
+        "supervisor_stop_agent",
+        "supervisor_restart_agent"
+      ]
+    }
+  },
+  "individual_overrides": {
+  }
+}
