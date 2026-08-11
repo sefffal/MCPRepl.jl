@@ -95,10 +95,12 @@ function get_server_capabilities()
         "prompts" => Dict{String,Any}(),  # We support prompts
         "resources" => Dict{String,Any}(),  # We support resources
         "logging" => Dict{String,Any}(),  # We support logging
+        # Per MCP spec, `experimental` maps capability names to objects, not
+        # booleans; strict clients reject boolean values during initialize.
         "experimental" => Dict{String,Any}(
-            "vscode_integration" => true,  # Custom VS Code integration
-            "supervisor_mode" => true,     # Multi-agent supervision
-            "proxy_routing" => true,       # Proxy-based routing
+            "vscode_integration" => Dict{String,Any}(),  # Custom VS Code integration
+            "supervisor_mode" => Dict{String,Any}(),     # Multi-agent supervision
+            "proxy_routing" => Dict{String,Any}(),       # Proxy-based routing
         ),
     )
 end
@@ -126,9 +128,16 @@ Dictionary containing initialization response with:
 - `ErrorException`: If protocol version is not supported
 """
 function initialize_session!(session::MCPSession, params::Dict)
-    # Validate session state
+    # A re-initialize is a client reconnecting, not an error. There is exactly one
+    # session per server (see MCPServer.jl), so rejecting this stranded the server
+    # after the first disconnect: every reconnect got an error and the only recovery
+    # was restarting Julia. Reconnects are routine over HTTP, so reset and continue.
     if session.state != UNINITIALIZED
-        error("Session already initialized or closed")
+        @info "Re-initializing existing MCP session (client reconnect)" session_id =
+            session.id previous_state = session.state
+        session.state = UNINITIALIZED
+        session.initialized_at = nothing
+        session.closed_at = nothing
     end
 
     session.state = INITIALIZING

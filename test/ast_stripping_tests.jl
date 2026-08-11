@@ -70,14 +70,25 @@ using MCPRepl
         @test contains(string(cleaned), "@warn")
     end
 
-    @testset "Print Statements Removed at All Levels" begin
-        # Test println removed inside function
+    @testset "Print Statements Preserved in Nested Scopes" begin
+        # Stripping a println from a function body is not output suppression - it
+        # permanently changes what that function does for the rest of the session.
         expr = Meta.parse("function test() println(\"inside\"); return 42 end")
         cleaned = MCPRepl.remove_println_calls(expr)
-        @test !contains(string(cleaned), "println")
+        @test contains(string(cleaned), "println")
 
-        # Test print removed in nested blocks
+        # Same for closures
+        expr = Meta.parse("f = x -> (println(\"in closure\"); x + 1)")
+        cleaned = MCPRepl.remove_println_calls(expr)
+        @test contains(string(cleaned), "println")
+
+        # ...and other nested scopes
         expr = Meta.parse("let x = 10; print(\"nested\"); x + 1 end")
+        cleaned = MCPRepl.remove_println_calls(expr)
+        @test contains(string(cleaned), "print")
+
+        # But a top-level print is still stripped
+        expr = Meta.parse("print(\"top level\"); x = 1")
         cleaned = MCPRepl.remove_println_calls(expr)
         @test !contains(string(cleaned), "print")
     end
@@ -120,10 +131,17 @@ using MCPRepl
         cleaned = MCPRepl.remove_println_calls(expr)
         @test cleaned === nothing  # Empty string parses to nothing
 
-        # Test expression with only println (should return nothing when removed)
+        # Test expression with only println (whole node is dropped)
         expr = Meta.parse("println(\"only this\")")
         cleaned = MCPRepl.remove_println_calls(expr)
-        @test cleaned === nothing
+        @test cleaned === MCPRepl.DROP_NODE
+
+        # `nothing` is a legal AST value, so it must not be mistaken for the
+        # delete-this-node sentinel
+        expr = Expr(:call, :f, nothing)
+        cleaned = MCPRepl.remove_println_calls(expr)
+        @test length(cleaned.args) == 2
+        @test cleaned.args[2] === nothing
 
         # Test nested logging in try/catch (try/catch is a nested scope, so @error preserved)
         expr = Meta.parse("try @error \"in try\"; x = 1 catch; @error \"in catch\" end")

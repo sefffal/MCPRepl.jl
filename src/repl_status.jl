@@ -1,9 +1,10 @@
 function repl_status_report()
-    if !isdefined(Main, :Pkg)
-        error("Expect Main.Pkg to be defined.")
-    end
-    Pkg = Main.Pkg
-
+    # Uses MCPRepl's own `using Pkg` (see the module header), not `Main.Pkg`.
+    # Requiring the binding in Main meant this failed whenever the user hadn't run
+    # `using Pkg`, and loading it on demand doesn't work either: `Core.eval(Main, ...)`
+    # creates the binding in a NEWER world than the one this function is running in,
+    # so the very next `Main.Pkg` still throws UndefVarError. Pkg is a declared
+    # dependency, so just use it directly.
     try
         # Basic environment info
         println("🔍 Julia Environment Investigation")

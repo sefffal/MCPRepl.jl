@@ -348,9 +348,9 @@ function create_handler(
                                 "resources" => Dict(),
                                 "logging" => Dict(),
                                 "experimental" => Dict(
-                                    "vscode_integration" => true,
-                                    "supervisor_mode" => true,
-                                    "proxy_routing" => true,
+                                    "vscode_integration" => Dict{String,Any}(),
+                                    "supervisor_mode" => Dict{String,Any}(),
+                                    "proxy_routing" => Dict{String,Any}(),
                                 ),
                             ),
                             "serverInfo" =>

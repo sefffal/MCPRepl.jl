@@ -51,8 +51,13 @@ using .Session: UNINITIALIZED, INITIALIZING, INITIALIZED, CLOSED
             "clientInfo" => Dict{String,Any}(),
         )
 
-        @test_throws ErrorException initialize_session!(session, params)
-        @test session.state == UNINITIALIZED  # Should rollback on error
+        # Per the MCP spec an unknown version is negotiated down, not rejected: the
+        # server answers with the newest version it supports and lets the client
+        # decide whether to proceed. Failing the handshake would break clients.
+        result = initialize_session!(session, params)
+        @test session.state == INITIALIZED
+        @test result["protocolVersion"] == "2025-11-25"
+        @test session.protocol_version == "2025-11-25"
     end
 
     @testset "Session Initialization - Missing Protocol Version" begin
@@ -67,7 +72,7 @@ using .Session: UNINITIALIZED, INITIALIZING, INITIALIZED, CLOSED
         @test session.state == UNINITIALIZED
     end
 
-    @testset "Session Initialization - Already Initialized" begin
+    @testset "Session Initialization - Reconnect" begin
         session = MCPSession()
 
         params = Dict{String,Any}(
@@ -79,8 +84,18 @@ using .Session: UNINITIALIZED, INITIALIZING, INITIALIZED, CLOSED
         initialize_session!(session, params)
         @test session.state == INITIALIZED
 
-        # Try to initialize again
-        @test_throws ErrorException initialize_session!(session, params)
+        # A second initialize is a client reconnecting, not an error. There is one
+        # session per server, so rejecting it stranded the server until Julia restarted.
+        result = initialize_session!(session, params)
+        @test session.state == INITIALIZED
+        @test haskey(result, "protocolVersion")
+
+        # Reconnecting after a close must work too
+        close_session!(session)
+        @test session.state == CLOSED
+        initialize_session!(session, params)
+        @test session.state == INITIALIZED
+        @test session.closed_at === nothing
     end
 
     @testset "Session Close" begin
@@ -137,9 +152,10 @@ using .Session: UNINITIALIZED, INITIALIZING, INITIALIZED, CLOSED
         @test haskey(caps, "logging")
         @test haskey(caps, "experimental")
 
-        @test caps["experimental"]["vscode_integration"] == true
-        @test caps["experimental"]["supervisor_mode"] == true
-        @test caps["experimental"]["proxy_routing"] == true
+        # MCP spec requires object values here, not booleans
+        @test caps["experimental"]["vscode_integration"] isa AbstractDict
+        @test caps["experimental"]["supervisor_mode"] isa AbstractDict
+        @test caps["experimental"]["proxy_routing"] isa AbstractDict
     end
 
     @testset "Session Lifecycle" begin

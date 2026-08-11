@@ -379,25 +379,41 @@ Base.display(d::IOBufferDisplay, mime::MIME, x) = show(d.io, mime, x)
 Base.display(d::IOBufferDisplay, mime, x) = show(d.io, mime, x)
 
 """
+    DROP_NODE
+
+Sentinel returned by [`remove_println_calls`](@ref) to mean "delete this AST node".
+
+A dedicated singleton is used rather than `nothing` because `nothing` is itself a
+legal value inside an `Expr`. Parsed source never contains it (the parser emits the
+symbol `:nothing` for the identifier), but programmatically built or macro-expanded
+ASTs can, and those would otherwise be silently mangled.
+"""
+struct DropNode end
+const DROP_NODE = DropNode()
+
+"""
     remove_println_calls(expr, toplevel=true)
 
 Strip println, print, printstyled, @show, and logging macros from an AST expression.
 When quiet mode is on, agents shouldn't use these to communicate since
 the user already sees code execution in their REPL.
 
-Logging macros (@error, @debug, @info, @warn) are only removed at the top level,
-not inside function definitions or other nested code.
+All stripping happens ONLY at the top level. Nested code — function bodies, closures,
+let/do/try blocks — is left untouched: removing a `println` from a function body is not
+output suppression, it permanently changes what that function does for the rest of the
+session.
+
+Returns [`DROP_NODE`](@ref) for nodes the caller should delete.
 """
 function remove_println_calls(expr, toplevel::Bool = true)
     if expr isa Expr
         # Check if this is a print-related call
-        if expr.head == :call
+        if expr.head == :call && toplevel
             func = expr.args[1]
-            # List of functions to remove (always, regardless of level)
             print_funcs = [:println, :print, :printstyled]
             # Match direct calls (println, print, printstyled)
             if func in print_funcs
-                return nothing
+                return DROP_NODE
             end
             # Match qualified calls (Base.println, Main.print, etc.)
             if (
@@ -407,53 +423,231 @@ function remove_println_calls(expr, toplevel::Bool = true)
                 func.args[end] isa QuoteNode &&
                 func.args[end].value in print_funcs
             )
-                return nothing
+                return DROP_NODE
             end
-        elseif expr.head == :macrocall
+        elseif expr.head == :macrocall && toplevel
             macro_name = expr.args[1]
-            # Remove @show always
+            # Remove @show at top level
             if macro_name == Symbol("@show")
-                return nothing
+                return DROP_NODE
             end
-            # Remove logging macros ONLY at top level
-            if toplevel
-                logging_macros =
-                    [Symbol("@error"), Symbol("@debug"), Symbol("@info"), Symbol("@warn")]
-                if macro_name in logging_macros
-                    return nothing
-                end
-                # Also handle qualified logging macros
-                if (
-                    macro_name isa Expr &&
-                    macro_name.head == :. &&
-                    length(macro_name.args) >= 2 &&
-                    macro_name.args[end] isa QuoteNode &&
-                    macro_name.args[end].value in [:error, :debug, :info, :warn]
-                )
-                    return nothing
-                end
+            # Remove logging macros
+            logging_macros =
+                [Symbol("@error"), Symbol("@debug"), Symbol("@info"), Symbol("@warn")]
+            if macro_name in logging_macros
+                return DROP_NODE
+            end
+            # Also handle qualified logging macros
+            if (
+                macro_name isa Expr &&
+                macro_name.head == :. &&
+                length(macro_name.args) >= 2 &&
+                macro_name.args[end] isa QuoteNode &&
+                macro_name.args[end].value in [:error, :debug, :info, :warn]
+            )
+                return DROP_NODE
             end
         end
 
-        # Determine if we're entering a nested scope (not top level anymore)
+        # Anything with its own scope stops being top level, so its contents are
+        # left alone. `:block` is deliberately absent: a bare begin/end at the
+        # prompt is still the agent's own top-level output.
         entering_nested = expr.head in [:function, :macro, :let, :do, :try, :->]
 
-        # Recursively process all arguments, filtering out nothings
+        # Recursively process all arguments, dropping deleted nodes
         new_args = []
         for arg in expr.args
             cleaned = remove_println_calls(arg, toplevel && !entering_nested)
-            if cleaned !== nothing
+            if cleaned !== DROP_NODE
                 push!(new_args, cleaned)
             end
         end
-        # If we have a block and removed some statements, rebuild it
-        if expr.head == :block && length(new_args) != length(expr.args)
-            return Expr(expr.head, new_args...)
-        else
-            return Expr(expr.head, new_args...)
-        end
+        return Expr(expr.head, new_args...)
     end
     return expr
+end
+
+# ============================================================================
+# User REPL turn tracking
+#
+# The agent and the user share one REPL, but visibility is asymmetric: the user
+# watches every agent expression execute in real time, while the agent sees
+# nothing the user types. Side effects leak through the shared `Main`, so the
+# agent can be left reasoning about state it never saw created.
+#
+# Agent `ex` calls do not write to the REPL history, so growth in that history
+# between agent calls is exactly the set of turns the user typed themselves.
+# ============================================================================
+
+const USER_HISTORY_MARK = Ref{Int}(-1)
+
+"""
+    user_repl_history_length() -> Int
+
+Number of entries in the user's REPL history, or `-1` if unavailable
+(no interactive REPL, or an unexpected history layout).
+"""
+function user_repl_history_length()
+    try
+        isdefined(Base, :active_repl) || return -1
+        return length(Base.active_repl.interface.modes[1].hist.history)
+    catch
+        return -1
+    end
+end
+
+"""
+    user_repl_turns(n = 10) -> Vector{Tuple{Symbol,String}}
+
+The most recent `n` turns the user entered at the REPL, as `(mode, code)` pairs.
+"""
+function user_repl_turns(n::Int = 10)
+    try
+        isdefined(Base, :active_repl) || return Tuple{Symbol,String}[]
+        hist = Base.active_repl.interface.modes[1].hist
+        total = length(hist.history)
+        total == 0 && return Tuple{Symbol,String}[]
+        lo = max(1, total - n + 1)
+        return [(hist.modes[i], hist.history[i]) for i = lo:total]
+    catch
+        return Tuple{Symbol,String}[]
+    end
+end
+
+"""
+    user_turn_notice() -> String
+
+A short notice describing how many REPL turns the user has taken since the last
+agent call, or `""` if none. Advances the mark, so each turn is reported once.
+
+The first call only establishes a baseline: history predating the agent's
+arrival is not a "turn since last call".
+"""
+function user_turn_notice()
+    n = user_repl_history_length()
+    n < 0 && return ""
+    prev = USER_HISTORY_MARK[]
+    USER_HISTORY_MARK[] = n
+    prev < 0 && return ""
+    delta = n - prev
+    delta <= 0 && return ""
+    return "\n[User took $delta REPL turn$(delta == 1 ? "" : "s") at the prompt since " *
+           "your last call. Call user_repl_history to see what they entered.]"
+end
+
+# ============================================================================
+# Output shaping for agent consumption
+#
+# The user reads results in their terminal and can scroll; the agent pays for
+# every character. These trim what the agent sees WITHOUT touching what is
+# echoed to the REPL, so the user keeps full fidelity.
+# ============================================================================
+
+"""
+Maximum characters of tool output returned to the agent before spilling to a file.
+"""
+const MAX_AGENT_OUTPUT_CHARS = 6000
+
+"""
+    trim_repl_frames(text) -> String
+
+Drop the REPL's own dispatch frames from the bottom of a stacktrace.
+
+Every error raised through `ex` carries ~15 identical frames, from
+`__repl_entry_eval_expanded_with_loc` down to `_start()`, describing how the REPL
+got here rather than anything about the failure.
+"""
+function trim_repl_frames(text::AbstractString)
+    lines = split(text, '\n')
+    idx = findfirst(l -> occursin("__repl_entry_eval_expanded_with_loc", l), lines)
+    idx === nothing && return String(text)
+    # Count frame markers, not lines: each frame spans a "[n] call" line plus an
+    # "@ Module path" line, so a line count roughly doubles the real figure.
+    nframes = count(l -> occursin(r"^\s*\[\d+\]", l), @view lines[idx:end])
+    nframes == 0 && return String(text)
+    kept = lines[1:idx-1]
+    push!(kept, "  [... $nframes REPL-internal frames omitted]")
+    return join(kept, '\n')
+end
+
+"""
+    truncate_for_agent(text; limit=MAX_AGENT_OUTPUT_CHARS) -> String
+
+Cap `text` at `limit` characters. Nothing is lost: the full text is written to a
+temp file whose path is named in the returned string, so the agent can read the
+remainder with its own file tools if it actually needs it.
+"""
+function truncate_for_agent(text::AbstractString; limit::Int = MAX_AGENT_OUTPUT_CHARS)
+    total_chars = length(text)
+    total_chars <= limit && return String(text)
+
+    path = try
+        p, io = mktemp(; cleanup = false)
+        try
+            write(io, text)
+        finally
+            close(io)
+        end
+        p
+    catch
+        nothing
+    end
+
+    kept = first(text, limit)
+    total_lines = count(==('\n'), text) + 1
+    kept_lines = count(==('\n'), kept) + 1
+    tail = if path === nothing
+        "\n\n[Output truncated: $kept_lines of $total_lines lines ($limit of $total_chars chars). Re-run with a narrower expression to see the rest.]"
+    else
+        "\n\n[Output truncated: $kept_lines of $total_lines lines ($limit of $total_chars chars). Full output: $path]"
+    end
+    return kept * tail
+end
+
+"""
+    trim_profile_preamble(text) -> String
+
+Drop the REPL's own frames from the top of a `Profile.print(format=:tree)` dump.
+
+A tree profile taken inside the REPL is rooted at `_start()`, so the first ~15 levels
+just describe how the REPL reached the user's code: they carry the full sample count
+and convey nothing.
+
+The surviving rows keep their original indentation. De-indenting them would mean
+parsing the `<overhead>╎<indent>count` row format to find where the gutter actually
+starts, which is more fragility than the saved width is worth.
+"""
+function trim_profile_preamble(text::AbstractString)
+    lines = split(text, '\n')
+    idx = findlast(l -> occursin("__repl_entry_eval_expanded_with_loc", l), lines)
+    idx === nothing && return String(text)
+    kept = lines[idx+1:end]
+    isempty(kept) && return String(text)
+    return join(kept, '\n')
+end
+
+"""
+    profile_report(code; warmup=true, mincount=5) -> String
+
+Profile `code` in the shared REPL and return a call tree pruned to significant frames.
+
+Kept as a top-level function rather than inline in the tool closure so that Revise can
+hot-reload it - tool closures are built once inside `start!` and are frozen thereafter.
+"""
+function profile_report(code::AbstractString; warmup::Bool = true, mincount::Int = 5)
+    # Running once first means type inference and codegen don't dominate the samples
+    warmup_block = warmup ? "begin\n$code\nend" : ""
+    wrapper = """
+    using Profile
+    $warmup_block
+    Profile.clear()
+    @profile begin
+        $code
+    end
+    Profile.print(format=:tree, sortedby=:count, recur=:flat, mincount=$mincount, noisefloor=2.0, C=false)
+    """
+    raw = execute_repllike(wrapper; description = "[Profiling code]", quiet = false)
+    return trim_profile_preamble(raw)
 end
 
 function execute_repllike(
@@ -477,17 +671,38 @@ function execute_repllike(
     repl = has_repl ? Base.active_repl : nothing
     backend = has_repl ? repl.backendref : nothing
 
-    # Auto-append semicolon in quiet mode to suppress output
-    if quiet && !REPL.ends_with_semicolon(str)
+    # Drive Revise the way the REPL's prompt hook does for the user. Agent turns
+    # never reach that hook, so without this an agent that edits a dev'd package
+    # and immediately runs code silently executes the OLD definitions.
+    if isdefined(Main, :Revise)
+        try
+            Base.invokelatest(Main.Revise.revise)
+        catch e
+            @debug "Revise.revise() failed before agent evaluation" exception = e
+        end
+    end
+
+    # Whether the caller themselves suppressed the result. Recorded BEFORE the
+    # auto-append below, because `str` is mutated: re-testing it afterwards would
+    # always report "ends with semicolon" in quiet mode and discard everything.
+    caller_suppressed_result = REPL.ends_with_semicolon(str)
+    show_result = !quiet && !caller_suppressed_result
+
+    # Auto-append semicolon in quiet mode to suppress the return value
+    if quiet && !caller_suppressed_result
         str = str * ";"
     end
 
     expr = Base.parse_input_line(str)
 
-    # In quiet mode, strip println statements from the AST
+    # In quiet mode, strip top-level println statements from the AST
     # User already sees code execution in their REPL - println is redundant
     if quiet
         expr = remove_println_calls(expr)
+        # The whole expression was a bare print call; evaluate to nothing
+        if expr === DROP_NODE
+            expr = nothing
+        end
     end
 
     if has_repl
@@ -566,15 +781,18 @@ function execute_repllike(
     end
 
     # Evaluate the expression
+    iserror = false
     response = try
         if has_repl
             result_pair = REPL.eval_on_backend(expr, backend)
-            result_pair.first  # Extract result from Pair{Any, Bool}
+            iserror = result_pair.second  # Pair{Any, Bool}: value => iserror
+            result_pair.first
         else
             # In server mode without interactive REPL, eval directly in Main
             Core.eval(Main, expr)
         end
     catch e
+        iserror = true
         e
     finally
         # Restore streams and clean up pipes
@@ -600,8 +818,11 @@ function execute_repllike(
     # Note: Output was already displayed in real-time by the async tasks
     # No need to print captured_content again unless silent mode
 
-    # Format the result for display
-    result_str = if !REPL.ends_with_semicolon(str)
+    # Format the result for display.
+    # Errors are ALWAYS rendered, even in quiet mode: quiet suppresses return
+    # VALUES, never failures. A swallowed exception is indistinguishable from
+    # success to an agent, which is far more expensive than a few extra tokens.
+    result_str = if iserror || show_result
         io_buf = IOBuffer()
         show(io_buf, MIME("text/plain"), response)
         String(take!(io_buf))
@@ -618,13 +839,17 @@ function execute_repllike(
         REPL.LineEdit.refresh_line(repl.mistate)
     end
 
+    # Tell the agent if the user has taken their own REPL turns in the meantime
+    notice = user_turn_notice()
+
+    # Shape the agent's copy only. `result_str` was already echoed to the REPL
+    # above in full, so the user still sees the complete stacktrace and output.
+    agent_str = iserror ? trim_repl_frames(result_str) : result_str
+
     # In quiet mode, don't return captured stdout/stderr (println output)
     # User already saw it in their REPL, no need to send it back to agent
-    if quiet
-        return result_str  # Only return the result value (which is "" in quiet mode)
-    else
-        return captured_content * result_str
-    end
+    payload = quiet ? agent_str : captured_content * agent_str
+    return truncate_for_agent(payload) * notice
 end
 
 SERVER = Ref{Union{Nothing,MCPServer}}(nothing)
@@ -1029,6 +1254,47 @@ function start!(;
         end
     )
 
+    user_repl_history_tool = @mcp_tool(
+        :user_repl_history,
+        """Show the most recent expressions the USER typed at the shared REPL.
+
+You and the user share one REPL and one `Main`, but you do not see their turns - only
+the state they leave behind. `ex` results carry a "[User took N REPL turns...]" notice
+when they have been active; call this to see what they actually ran.
+
+Only the user's input is recorded here (your own `ex` calls are not), and their output
+is not captured - re-evaluate a binding if you need its current value.""",
+        Dict(
+            "type" => "object",
+            "properties" => Dict(
+                "n" => Dict(
+                    "type" => "integer",
+                    "description" => "How many recent turns to show (default: 10)",
+                ),
+            ),
+            "required" => [],
+        ),
+        args -> begin
+            try
+                n = round(Int, get(args, "n", 10))
+                n <= 0 && return "Error: n must be positive"
+                turns = user_repl_turns(n)
+                if isempty(turns)
+                    return "No user REPL history available (no interactive REPL, or nothing entered yet)."
+                end
+                io = IOBuffer()
+                println(io, "Last $(length(turns)) user REPL turn(s), oldest first:")
+                for (mode, code) in turns
+                    prefix = mode === :julia ? "julia>" : "$mode>"
+                    println(io, "\n$prefix $code")
+                end
+                return String(take!(io))
+            catch e
+                "Error reading user REPL history: $e"
+            end
+        end
+    )
+
     usage_instructions_tool =
         @mcp_tool :usage_instructions "Get Julia REPL usage instructions and best practices for AI agents." Dict(
             "type" => "object",
@@ -1137,8 +1403,16 @@ Ensures agents understand:
         :ex,
         """Execute Julia code in a persistent REPL. User sees all code execute in real-time.
 
-Default (q=true): Returns only printed output/errors, suppresses return values (saves 70-90% tokens).
-Verbose (q=false): Returns full output including return value - use ONLY when you need the result to make a decision.
+Default (q=true): suppresses the return value and captured stdout to save tokens.
+Verbose (q=false): also returns the return value and any printed output - use when you
+need the result to make a decision.
+
+Errors are ALWAYS returned, in both modes. Silence from q=true means the code ran and
+produced no error - it is never a hidden failure.
+
+Note: in quiet mode, top-level `println`/`print`/`@show`/`@info`-style calls are stripped
+before evaluation, since the user already sees execution live. Code inside function
+bodies and other nested scopes is never modified.
 
 Never use `julia` in bash. Call usage_instructions first for workflow guidance.""",
         Dict(
@@ -1150,7 +1424,7 @@ Never use `julia` in bash. Call usage_instructions first for workflow guidance."
                 ),
                 "q" => Dict(
                     "type" => "boolean",
-                    "description" => "Quiet mode: suppresses return value to save tokens (default: true). Set to false to see the computed result.",
+                    "description" => "Quiet mode: suppresses the return value and printed output to save tokens (default: true). Errors are still returned. Set false to see the computed result.",
                 ),
                 "s" => Dict(
                     "type" => "boolean",
@@ -1612,26 +1886,43 @@ Use this to discover which commands are available for the `execute_vscode_comman
 
     profile_tool = @mcp_tool(
         :profile_code,
-        "Profile Julia code to identify performance bottlenecks.",
-        MCPRepl.text_parameter("code", "Julia code to profile"),
+        """Profile Julia code to identify performance bottlenecks.
+
+Returns a call tree pruned to significant frames, so the hot path is readable rather
+than buried in hundreds of one-sample rows.
+
+By default the code runs ONCE before profiling, so that type inference and codegen
+don't dominate the samples. Set warmup=false if the code has side effects that must
+not happen twice.""",
+        Dict(
+            "type" => "object",
+            "properties" => Dict(
+                "code" =>
+                    Dict("type" => "string", "description" => "Julia code to profile"),
+                "warmup" => Dict(
+                    "type" => "boolean",
+                    "description" => "Run the code once before profiling to exclude JIT compilation (default: true). Set false if the code has side effects.",
+                ),
+                "mincount" => Dict(
+                    "type" => "integer",
+                    "description" => "Omit frames with fewer than this many samples (default: 5). Raise to shrink output.",
+                ),
+            ),
+            "required" => ["code"],
+        ),
         args -> begin
             try
                 code_to_profile = get(args, "code", "")
                 if isempty(code_to_profile)
                     return "Error: code parameter is required"
                 end
-
-                wrapper = """
-                using Profile
-                Profile.clear()
-                @profile begin
-                    $code_to_profile
-                end
-                Profile.print(format=:flat, sortedby=:count)
-                """
-                execute_repllike(wrapper; description = "[Profiling code]", quiet = false)
+                profile_report(
+                    code_to_profile;
+                    warmup = get(args, "warmup", true),
+                    mincount = round(Int, get(args, "mincount", 5)),
+                )
             catch e
-                "Error profiling code: \$e"
+                "Error profiling code: $e"
             end
         end
     )
@@ -2558,6 +2849,7 @@ Terminates the active debug session and returns to normal execution.
     # Collect all tools
     all_tools = [
         ping_tool,
+        user_repl_history_tool,
         usage_instructions_tool,
         usage_quiz_tool,
         tool_help_tool,

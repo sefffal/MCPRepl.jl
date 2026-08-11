@@ -11,6 +11,18 @@
 2. **Default to `q=true` (quiet mode)** - Saves 70-90% tokens by suppressing return values
 3. **Use `q=false` ONLY when you need the return value for a decision**
 
+**Errors are always returned, in both modes.** Empty output from `q=true` means the code
+ran cleanly - it is never a hidden failure, so you don't need `q=false` "just to check".
+
+**In quiet mode, top-level `println`/`print`/`@show`/`@info` calls are stripped before
+evaluation** (the user already sees execution live). Nested code is never touched: a
+`println` inside a function body you define stays intact and still runs when called.
+
+**Visibility is asymmetric.** The user sees your turns, but you do not see theirs - only
+the state they leave behind in `Main`. When they have been active, `ex` results carry a
+`[User took N REPL turns...]` notice; call `user_repl_history()` to see what they ran.
+Their *output* is not captured, so re-evaluate a binding if you need its value.
+
 **When to use `q=false`:**
 ```julia
 ex(e="length(result) == 5", q=false)     # ✅ Need boolean to decide next step
@@ -52,7 +64,7 @@ ex(e="function f() ... end", q=false)    # ❌ Definitions
 
 **Code intelligence:** `lsp_find_references()`, `lsp_rename()`, `lsp_code_actions()`
 
-**Utilities:** `format_code(path)`, `ping()`, `investigate_environment()`
+**Utilities:** `format_code(path)`, `ping()`, `investigate_environment()`, `user_repl_history()`
 
 **Need help with a tool?** → `tool_help("tool_name")` or `tool_help("tool_name", extended=true)`
 
