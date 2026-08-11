@@ -140,15 +140,17 @@ function initialize_session!(session::MCPSession, params::Dict)
         error("Missing required parameter: protocolVersion")
     end
 
-    # Validate protocol version (we support 2024-11-05 and 2025-06-18)
-    supported_versions = ["2024-11-05", "2025-06-18"]
-    if !(protocol_version in supported_versions)
-        session.state = UNINITIALIZED
-        error(
-            "Unsupported protocol version: $protocol_version. Server supports: $(join(supported_versions, ", "))",
-        )
+    # Negotiate protocol version (newest supported version last)
+    supported_versions = ["2024-11-05", "2025-06-18", "2025-11-25"]
+    # Per the MCP spec, a client asking for a version we don't know gets the newest
+    # version we do support rather than a failed handshake.
+    supported_version = if protocol_version in supported_versions
+        protocol_version  # Use the client's requested version
+    else
+        @warn "Unsupported protocol version requested, negotiating down" requested =
+            protocol_version supported = last(supported_versions)
+        last(supported_versions)
     end
-    supported_version = protocol_version  # Use the client's requested version
 
     # Store client capabilities
     session.client_capabilities = get(params, "capabilities", Dict{String,Any}())
@@ -157,7 +159,7 @@ function initialize_session!(session::MCPSession, params::Dict)
     session.client_info = get(params, "clientInfo", Dict{String,Any}())
 
     # Mark session as initialized
-    session.protocol_version = protocol_version
+    session.protocol_version = supported_version
     session.state = INITIALIZED
     session.initialized_at = now()
 
